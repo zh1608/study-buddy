@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Study Buddy (offline)</title>
+<title>Study Buddy</title>
 <meta name="claude:search" content="A personal study app for a two-year finance and business self-study plan, organised into seven schools with topics, short lessons, personal notes, tests, spaced-repetition flashcards and resource lists. You study each concept, write it in your own words, test yourself and track deliverables, reading and company research. Deep teal with coral accents, like a private university portal or learning dashboard.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -130,6 +130,9 @@ body.ai .row.ai-only{display:flex!important}
 .check input{width:20px;height:20px;margin-top:3px;flex:none;accent-color:var(--ok)}
 .check.done span{text-decoration:line-through;color:var(--mute)}
 .empty{padding:20px;border:1px dashed var(--line);border-radius:14px;color:var(--mute)}
+#savebar{background:var(--acc);color:#fff;padding:10px clamp(16px,3vw,34px);display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-weight:600}
+#savebar[hidden]{display:none}
+#savebar .btn{background:#fff;color:#b23a12}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--deep);color:#fff;padding:10px 18px;border-radius:999px;font-weight:600;z-index:20;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.on{opacity:1}
 
@@ -154,6 +157,7 @@ body.ai .row.ai-only{display:flex!important}
       <div class="timer" id="timer"></div>
       <nav class="mnav" id="mnav" aria-label="Sections"></nav>
     </div>
+    <div id="savebar" role="alert" hidden></div>
     <div id="view"><div class="wrap"><h1>Study Buddy</h1><p class="mute">Loading your schools…</p></div></div>
   </main>
 </div>
@@ -1118,61 +1122,235 @@ for (const s of SCHOOLS) for (const t of s.topics) {
 const ALL_ITEMS = Object.values(ITEMS);
 
 /* ---------- storage ---------- */
-const LS = "ns-study-v1";
+/* Data manager. Owns every read and write of saved data; UI code only calls save(part).
+   Database: IndexedDB "studyBuddyDB" (version 1) with two object stores:
+     appData  - the D object split into stable records: "core", "work", "notes:<topicId>"
+     metadata - "schema", "lastSave", "init", "migration" (+ "recovered:<time>" if a record was damaged)
+   Only changed records are written, in one transaction, so a save is all-or-nothing. */
+const LS = "ns-study-v1";              // old LocalStorage key, kept untouched as a recoverable copy
+const PENDING = "study-buddy-pending"; // emergency copy of unsaved parts, written only as the page closes
+const DB_NAME = "studyBuddyDB", DB_VER = 1, SCHEMA = 1;
 const blank = () => ({ core: { st: {}, srs: {}, quiz: [], log: {}, act: {}, done: {}, last: "", y2: "", review: {}, deep: {}, rd: {} }, work: { res: {}, prac: {}, cases: {}, companies: [], memos: [], books: {}, mybooks: [], cards: [] }, notes: {} });
-let D = blank();
-try { const raw = localStorage.getItem(LS); if (raw) D = Object.assign(blank(), JSON.parse(raw)); } catch (e) {}
-for (const k of Object.keys(blank().core)) if (D.core[k] == null) D.core[k] = blank().core[k];
-for (const k of Object.keys(blank().work)) if (D.work[k] == null) D.work[k] = blank().work[k];
-
-let db = null, me = null, cloud = "local"; // local | loading | cloud | error
-const dirty = new Set(); let saveT = null;
-function persistLocal() { try { localStorage.setItem(LS, JSON.stringify(D)); } catch (e) {} }
-function save(doc) { dirty.add(doc); persistLocal(); clearTimeout(saveT); saveT = setTimeout(flush, 900); }
-let flushing = false;
-async function flush() {
-  if (cloud !== "cloud" || !db || flushing) return;
-  flushing = true;
-  try {
-    while (dirty.size) {
-      const doc = [...dirty][0]; dirty.delete(doc);
-      const body = doc === "core" ? D.core : doc === "work" ? D.work : (D.notes[doc.slice(6)] || {});
-      await db.doc(`data/users/${me}/${doc}`).set(JSON.parse(JSON.stringify(body)));
-    }
-    setSync("Saved to your Claude account");
-  } catch (e) { setSync("Couldn't save online just now. Kept on this device."); }
-  flushing = false;
+const isObj = v => !!v && typeof v === "object" && !Array.isArray(v);
+function fillPart(part, v) { // keep every saved field, add any missing ones
+  const b = blank()[part], out = isObj(v) ? { ...v } : {};
+  for (const [k, def] of Object.entries(b)) if (out[k] == null || Array.isArray(def) !== Array.isArray(out[k]) || typeof def !== typeof out[k]) out[k] = def;
+  return out;
 }
-function setSync(t) { const el = $("#sync"); if (el) el.textContent = t; }
-const saveNotes = tid => save("notes-" + tid);
+const validD = x => isObj(x) && isObj(x.core) && isObj(x.work) && (x.notes == null || isObj(x.notes));
+const hasData = d => !!d && [d.core?.st, d.core?.srs, d.core?.log, d.core?.done, d.notes, d.work?.books, d.work?.res].some(o => o && Object.keys(o).length) || [d?.core?.quiz, d?.work?.companies, d?.work?.memos, d?.work?.cards, d?.work?.mybooks].some(a => a && a.length);
 
+let D = blank();
+const Store = {
+  db: null, mode: "starting", // starting | idb | local | failed
+  dirty: new Set(), timer: null, writing: false, lastSave: 0, error: "", ready: false,
+  partKey: p => p.startsWith("notes-") ? "notes:" + p.slice(6) : p,
+  partValue(p) { return p === "core" ? D.core : p === "work" ? D.work : (D.notes[p.slice(6)] || {}); },
+
+  open() {
+    return new Promise((res, rej) => {
+      if (!("indexedDB" in self) || !indexedDB) return rej(new Error("IndexedDB is not available in this browser"));
+      let r; try { r = indexedDB.open(DB_NAME, DB_VER); } catch (e) { return rej(e); }
+      r.onupgradeneeded = () => { const db = r.result; if (!db.objectStoreNames.contains("appData")) db.createObjectStore("appData"); if (!db.objectStoreNames.contains("metadata")) db.createObjectStore("metadata"); };
+      r.onsuccess = () => { const db = r.result; db.onversionchange = () => db.close(); res(db); };
+      r.onerror = () => rej(r.error || new Error("Couldn't open the database"));
+      r.onblocked = () => rej(new Error("The database is blocked by another open tab"));
+    });
+  },
+  tx(stores, mode, fn) { // one short transaction; resolves only when the browser confirms it
+    return new Promise((res, rej) => {
+      let t; try { t = this.db.transaction(stores, mode); } catch (e) { return rej(e); }
+      const out = fn(t);
+      t.oncomplete = () => res(out);
+      t.onerror = () => rej(t.error || new Error("Database write failed"));
+      t.onabort = () => rej(t.error || new Error("Database write was cancelled"));
+    });
+  },
+  readAll() {
+    return this.tx(["appData", "metadata"], "readonly", t => {
+      const out = { data: {}, meta: {} };
+      const a = t.objectStore("appData"), m = t.objectStore("metadata");
+      a.openCursor().onsuccess = e => { const c = e.target.result; if (c) { out.data[c.key] = c.value; c.continue(); } };
+      m.openCursor().onsuccess = e => { const c = e.target.result; if (c) { out.meta[c.key] = c.value; c.continue(); } };
+      return out;
+    });
+  },
+  writeParts(parts, extraMeta = {}) { // parts: { "core": obj, "notes:x": obj }
+    const at = Date.now();
+    return this.tx(["appData", "metadata"], "readwrite", t => {
+      const a = t.objectStore("appData"), m = t.objectStore("metadata");
+      for (const [k, v] of Object.entries(parts)) a.put(v, k);
+      m.put({ at }, "lastSave");
+      for (const [k, v] of Object.entries(extraMeta)) m.put(v, k);
+    }).then(() => at);
+  },
+
+  async init() {
+    let raw = null;
+    try { this.db = await this.open(); raw = await this.readAll(); this.mode = "idb"; }
+    catch (e) { this.mode = "local"; this.error = "This browser isn't allowing the app's database (" + (e.message || e) + "). Progress is being kept in simpler browser storage instead."; }
+    if (this.mode === "idb") {
+      const d = raw.data, meta = raw.meta, recovered = {};
+      this.lastSave = meta.lastSave?.at || 0;
+      if (isObj(d.core) || isObj(d.work)) { // 1. the database already has data: use it, record by record
+        for (const p of ["core", "work"]) { if (d[p] !== undefined && !isObj(d[p])) recovered[p] = d[p]; D[p] = fillPart(p, d[p]); }
+        for (const [k, v] of Object.entries(d)) if (k.startsWith("notes:")) { if (isObj(v)) D.notes[k.slice(6)] = v; else recovered[k] = v; }
+        if (Object.keys(recovered).length) { // keep damaged records aside instead of losing them
+          await this.writeParts({}, { ["recovered:" + Date.now()]: recovered }).catch(() => {});
+          this.notice = "Part of your saved data was damaged. The rest loaded normally, and the damaged part was kept aside.";
+        }
+      } else if (meta.migration?.status !== "done") await this.migrateFromLocalStorage();
+      if (!meta.init) this.writeParts({}, { init: { at: Date.now(), version: DB_VER }, schema: { version: SCHEMA } }).catch(e => this.fail(e));
+      else if ((meta.schema?.version || 0) < SCHEMA) this.writeParts({}, { schema: { version: SCHEMA } }).catch(e => this.fail(e));
+    } else { // fallback: read the old LocalStorage copy so nothing is lost
+      try { const x = JSON.parse(localStorage.getItem(LS) || "null"); if (validD(x)) D = { core: fillPart("core", x.core), work: fillPart("work", x.work), notes: x.notes || {} }; } catch (e) {}
+    }
+    this.applyPending();
+    this.ready = true; this.status();
+    if (navigator.storage?.persist) navigator.storage.persisted().then(p => p || navigator.storage.persist()).then(p => { this.persisted = !!p; }).catch(() => {});
+  },
+
+  /* One-time move from LocalStorage ("ns-study-v1"). The old key is never deleted. */
+  async migrateFromLocalStorage() {
+    let src = null;
+    try { src = localStorage.getItem(LS); } catch (e) {}
+    if (!src) return; // nothing to move: start fresh, write nothing until the first change
+    let x; try { x = JSON.parse(src); } catch (e) { this.notice = "Old saved data was found but couldn't be read. It is still kept in the browser untouched."; return; }
+    if (!validD(x)) { this.notice = "Old saved data was found but wasn't in the expected format. It is still kept untouched."; return; }
+    D = { core: fillPart("core", x.core), work: fillPart("work", x.work), notes: isObj(x.notes) ? x.notes : {} };
+    const parts = { core: D.core, work: D.work };
+    for (const [t, v] of Object.entries(D.notes)) parts["notes:" + t] = v;
+    try {
+      await this.writeParts(parts, { migration: { status: "verifying", from: LS, at: Date.now() } });
+      const back = await this.readAll(); // verify: every record is there and matches
+      const ok = Object.keys(parts).every(k => back.data[k] !== undefined && JSON.stringify(back.data[k]) === JSON.stringify(parts[k]));
+      if (!ok) throw new Error("verification failed");
+      this.lastSave = await this.writeParts({}, { migration: { status: "done", from: LS, at: Date.now(), records: Object.keys(parts).length } });
+      this.migrated = true;
+    } catch (e) { this.fail(e); this.notice = "Moving your existing progress into the new database didn't finish. Your progress is loaded and the original copy is safe; the move will be retried next time."; }
+  },
+
+  /* If the page closed before a save finished, the unsaved parts were copied to PENDING. */
+  applyPending() {
+    let p = null; try { p = JSON.parse(localStorage.getItem(PENDING) || "null"); } catch (e) {}
+    if (!p || !isObj(p.parts)) return;
+    if (!(p.at > this.lastSave)) { try { localStorage.removeItem(PENDING); } catch (e) {} return; }
+    for (const [k, v] of Object.entries(p.parts)) {
+      if (k === "core" || k === "work") D[k] = fillPart(k, v); else if (k.startsWith("notes-") && isObj(v)) D.notes[k.slice(6)] = v;
+      this.dirty.add(k);
+    }
+    this.recoveredPending = true; this.schedule(50);
+  },
+
+  mark(part, delay) { this.dirty.add(part); this.schedule(delay); },
+  schedule(delay = 300) { clearTimeout(this.timer); this.timer = setTimeout(() => this.flush(), delay); this.status("saving"); },
+  async flush() {
+    clearTimeout(this.timer);
+    if (!this.ready || this.writing) return;
+    if (!this.dirty.size) return this.status();
+    const parts = [...this.dirty]; this.dirty.clear();
+    if (this.mode !== "idb") return this.flushLocal(parts);
+    const rec = {};
+    for (const p of parts) rec[this.partKey(p)] = this.partValue(p);
+    this.writing = true;
+    try {
+      this.lastSave = await this.writeParts(rec);
+      this.error = ""; this.retry = 0;
+      if (!this.dirty.size) { try { localStorage.removeItem(PENDING); } catch (e) {} }
+      BC?.postMessage({ parts, at: this.lastSave });
+      this.status();
+    } catch (e) {
+      parts.forEach(p => this.dirty.add(p)); // keep them for the next attempt
+      this.fail(e);
+      if ((this.retry = (this.retry || 0) + 1) <= 5) setTimeout(() => this.flush(), 3000 * this.retry);
+    } finally { this.writing = false; if (this.dirty.size && !this.error) this.schedule(); else this.status(); }
+  },
+  flushLocal(parts) {
+    try { localStorage.setItem(LS, JSON.stringify(D)); if (!localStorage.getItem(LS)) throw new Error("not stored"); this.lastSave = Date.now(); this.error = this.mode === "local" ? this.error : ""; this.status(); }
+    catch (e) { parts.forEach(p => this.dirty.add(p)); this.mode = "failed"; this.fail(e); }
+  },
+  /* Page closing: start the database write, and keep a synchronous copy in case it can't finish. */
+  emergency() {
+    if (!this.ready || !this.dirty.size) return;
+    const parts = {}; for (const p of this.dirty) parts[p] = this.partValue(p);
+    try { localStorage.setItem(PENDING, JSON.stringify({ at: Date.now(), parts })); } catch (e) {}
+    this.flush();
+  },
+  fail(e) {
+    const quota = /quota/i.test((e?.name || "") + (e?.message || ""));
+    this.error = quota ? "Your browser's storage is full, so your latest changes may not have been saved." : "Your latest changes may not have been saved (" + (e?.message || "database error") + "). The app will keep retrying.";
+    this.status();
+  },
+  /* Called by another tab after it saves: reload just those records so tabs never overwrite each other. */
+  async reload(parts) {
+    if (this.mode !== "idb") return;
+    try {
+      const keys = parts.map(p => this.partKey(p));
+      const vals = await this.tx(["appData"], "readonly", t => { const o = {}; const s = t.objectStore("appData"); keys.forEach(k => s.get(k).onsuccess = e => o[k] = e.target.result); return o; });
+      for (const p of parts) { if (this.dirty.has(p)) continue; const v = vals[this.partKey(p)]; if (v === undefined) continue; if (p === "core" || p === "work") D[p] = fillPart(p, v); else D.notes[p.slice(6)] = v; }
+      const a = document.activeElement; if (!(a && /TEXTAREA|INPUT|SELECT/.test(a.tagName))) render();
+    } catch (e) {}
+  },
+  status(state) {
+    const el = $("#sync"), bar = $("#savebar");
+    const t = this.lastSave ? new Date(this.lastSave).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+    let txt;
+    if (this.error) txt = "Not saved: retrying";
+    else if (state === "saving" || this.writing) txt = "Saving…";
+    else if (cloud === "cloud") txt = "Saved to this browser and your Claude account" + (t ? " · " + t : "");
+    else txt = this.lastSave ? "All changes saved · " + t : "Saved automatically in this browser";
+    if (el) el.textContent = txt;
+    if (bar) { const msg = this.error || this.notice || ""; bar.hidden = !msg; if (msg) bar.innerHTML = `<span>${esc(msg)}</span> <button class="btn sm" id="sbclose">OK</button>`; }
+  }
+};
+const BC = "BroadcastChannel" in self ? new BroadcastChannel("study-buddy") : null;
+if (BC) BC.onmessage = e => Store.reload(e.data?.parts || []);
+addEventListener("pagehide", () => Store.emergency());
+addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") Store.emergency(); });
+
+/* UI-facing API (unchanged names). Typing is debounced longer than clicks. */
+let TYPING = false;
+function save(part) { if (cloudPending) editedWhileLoading.add(part); Store.mark(part, TYPING ? 800 : 250); if (cloud === "cloud") cloudDirty.add(part), scheduleCloud(); }
+const saveNotes = tid => save("notes-" + tid);
+function setSync(t) { Store.status(); }
+
+/* ---------- optional Claude account sync (only inside Claude; GitHub Pages never uses it) ---------- */
+let db = null, me = null, cloud = "local", cloudPending = false;
+const cloudDirty = new Set(), editedWhileLoading = new Set(); let cloudT = null, cloudBusy = false;
+const scheduleCloud = () => { clearTimeout(cloudT); cloudT = setTimeout(flushCloud, 1200); };
+async function flushCloud() {
+  if (cloud !== "cloud" || !db || cloudBusy) return;
+  cloudBusy = true;
+  try { while (cloudDirty.size) { const p = [...cloudDirty][0]; await db.doc(`data/users/${me}/${p}`).set(JSON.parse(JSON.stringify(Store.partValue(p)))); cloudDirty.delete(p); } }
+  catch (e) { setTimeout(flushCloud, 20000); }
+  cloudBusy = false;
+}
+let cloudTries = 0;
 async function connectCloud() {
-  if (!window.claude?.use) { setSync("Saved on this device"); return; }
-  cloud = "loading"; setSync("Connecting…");
+  if (!window.claude?.use) return;
+  cloudPending = true;
   try {
     const [d, u] = await Promise.all([claude.use("db"), claude.use("user")]);
-    if (!d || !u) { cloud = "local"; setSync("Saved on this device"); return; }
-    const id = await u.id(); if (!id) { cloud = "local"; setSync("Saved on this device"); return; }
+    if (!d || !u) { cloudPending = false; return; }
+    const id = await u.id(); if (!id) { cloudPending = false; return; }
     db = d; me = id;
     const names = ["core", "work", ...Object.keys(TOPICS).map(t => "notes-" + t)];
-    const timer = new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 12000));
+    const timer = new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 20000));
     const snaps = await Promise.race([Promise.all(names.map(n => db.doc(`data/users/${me}/${n}`).get())), timer]);
     let found = false;
     snaps.forEach((s, i) => {
-      if (!s.exists) return; found = true; const v = JSON.parse(JSON.stringify(s.data()));
-      const n = names[i];
-      if (n === "core") D.core = Object.assign(blank().core, v);
-      else if (n === "work") D.work = Object.assign(blank().work, v);
-      else D.notes[n.slice(6)] = v;
+      const n = names[i]; if (!s.exists) return; found = true;
+      if (editedWhileLoading.has(n)) return; // changes made on this device while loading win
+      const v = JSON.parse(JSON.stringify(s.data()));
+      if (n === "core" || n === "work") D[n] = fillPart(n, v); else D.notes[n.slice(6)] = v;
+      Store.mark(n, 300); // keep the browser database in step with the account
     });
-    cloud = "cloud";
+    cloud = "cloud"; cloudPending = false;
     const cached = snaps.some(x => x.metadata?.fromCache);
-    const hasLocal = JSON.stringify({ c: D.core, w: D.work, n: D.notes }) !== JSON.stringify({ c: blank().core, w: blank().work, n: {} });
-    if (!found && !cached && hasLocal) { // first time on this account: upload what this device has
-      names.forEach(n => { if (n === "core" || n === "work" || D.notes[n.slice(6)]) dirty.add(n); });
-    }
-    persistLocal(); flush(); setSync("Saved to your Claude account"); render();
-  } catch (e) { cloud = "error"; setSync("Offline: saving on this device"); }
+    if (!found && !cached && hasData(D)) { cloudDirty.add("core"); cloudDirty.add("work"); Object.keys(D.notes).forEach(t => cloudDirty.add("notes-" + t)); }
+    editedWhileLoading.forEach(n => cloudDirty.add(n)); editedWhileLoading.clear();
+    flushCloud(); Store.status(); render();
+  } catch (e) { if (++cloudTries < 4) setTimeout(connectCloud, 15000 * cloudTries); else cloudPending = false; }
 }
 
 /* ---------- AI (Claude) ---------- */
@@ -1205,7 +1383,7 @@ function drawNav(route) {
   $("#side").innerHTML = `<div class="brand">Study <b>Buddy</b></div><div class="tag">Your personal university, 2027–2028</div>` +
     NAV.map(([k, l]) => `<a href="#${k}" class="${cur === k ? "on" : ""}">${l}</a>`).join("") +
     `<div class="grp">Schools</div>` + SCHOOLS.map(s => `<a href="#s-${s.id}" class="${route === "s-" + s.id ? "on" : ""}"><span class="dot" style="background:${s.color}"></span>${s.n}. ${esc(s.name)}</a>`).join("") +
-    `<div class="sync" id="sync">${cloud === "cloud" ? "Saved to your Claude account" : "Saved on this device"}</div>`;
+    `<div class="sync" id="sync"></div>`;
   $("#mnav").innerHTML = NAV.map(([k, l]) => `<a href="#${k}" class="${cur === k ? "on" : ""}">${l}</a>`).join("");
 }
 
@@ -1220,12 +1398,13 @@ function drawTimer() {
 function logMins(n) { if (n < 1) return; const d = today(); D.core.log[d] = (D.core.log[d] || 0) + n; touch(); save("core"); }
 function stopTimer(done) {
   clearInterval(TM.h); const mins = Math.round((Date.now() - TM.start) / 60000);
-  TM.run = false; logMins(done ? TM.len : mins); drawTimer();
+  TM.run = false; delete D.core.ses?.timer; logMins(done ? TM.len : mins); drawTimer();
   toast(done ? `Focus done: ${TM.len} minutes logged. Take 5.` : mins ? `${mins} minutes logged` : "Timer stopped");
   if (location.hash === "#home" || !location.hash) render();
 }
+function startTimer(len, start) { TM.len = len; TM.start = start; TM.run = true; TM.left = len * 60; clearInterval(TM.h); TM.h = setInterval(() => { TM.left = Math.max(0, TM.len * 60 - Math.floor((Date.now() - TM.start) / 1000)); drawTimer(); if (!TM.left) stopTimer(true); }, 1000); drawTimer(); }
 document.addEventListener("click", e => {
-  if (e.target.id === "tmGo") { TM.len = +$("#tmLen").value; TM.left = TM.len * 60; TM.start = Date.now(); TM.run = true; TM.h = setInterval(() => { TM.left = Math.max(0, TM.len * 60 - Math.floor((Date.now() - TM.start) / 1000)); drawTimer(); if (!TM.left) stopTimer(true); }, 1000); drawTimer(); }
+  if (e.target.id === "tmGo") { startTimer(+$("#tmLen").value, Date.now()); (D.core.ses = D.core.ses || {}).timer = { len: TM.len, start: TM.start }; save("core"); }
   if (e.target.id === "tmStop") stopTimer(false);
 });
 
@@ -1326,8 +1505,9 @@ function itemHTML(it, notes) {
 }
 
 TABS.test = (t) => {
+  const resume = resumeQuizHTML();
   const hist = D.core.quiz.map((q, i) => ({ ...q, i })).filter(q => q.t === t.id).slice(-12).reverse();
-  return `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))">
+  return `${resume}<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))">
     <div class="card"><h3>Topic test</h3><p class="mute small">${t.quiz.length} questions, shuffled, with explanations.</p><button class="btn acc" data-quiz="${t.id}">Start test</button></div>
     <div class="card ai-only"><h3>Fresh test from Claude</h3><p class="mute small">10 new multiple-choice questions on this topic, weighted to concepts you're learning.</p><button class="btn" data-aiquiz="${t.id}">Generate test</button></div>
     <div class="card ai-only"><h3>Exam question</h3><p class="mute small">Claude sets a written question like a university exam, then marks your answer.</p><button class="btn" data-exam="${t.id}">Set me a question</button></div>
@@ -1377,10 +1557,13 @@ const logForm = (kind, tid, ph1, ph2) => `<form class="card logform" data-kind="
   <div style="margin-top:12px"><button class="btn">Save entry</button></div></form>`;
 
 /* quiz runner */
-function runQuiz(area, qs, meta) {
-  let i = 0, score = 0;
+function runQuiz(area, qs, meta, from) {
+  let i = from?.i || 0, score = from?.score || 0;
+  const page = location.hash || "#home";
   const step = () => {
+    if (i < qs.length) { (D.core.ses = D.core.ses || {}).quiz = { qs, meta, i, score, page }; save("core"); }
     if (i >= qs.length) {
+      if (D.core.ses) delete D.core.ses.quiz;
       D.core.quiz.push({ t: meta.t, s: score, n: qs.length, d: today(), ai: !!meta.ai }); if (D.core.quiz.length > 400) D.core.quiz.shift();
       touch(); save("core");
       area.innerHTML = `<div class="card q"><h2>${score}/${qs.length}</h2><p>${score / qs.length >= .8 ? "Excellent. Move on or try a Claude test." : score / qs.length >= .5 ? "Good base. Re-read the concepts you missed, then retake." : "Go back to Learn, review the lessons, then try again."}</p><button class="btn" data-again="1">Close</button></div>`;
@@ -1396,6 +1579,10 @@ function runQuiz(area, qs, meta) {
     });
   };
   step(); area.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function resumeQuizHTML() {
+  const q = D.core.ses?.quiz; if (!q || q.page !== (location.hash || "#home")) return "";
+  return `<div class="card" style="border-left:6px solid var(--acc);margin-bottom:14px"><b>You have an unfinished test</b><p class="small mute">${esc(q.meta?.label || "Topic test")} · question ${q.i + 1} of ${q.qs.length}, ${q.score} correct so far</p><div class="row"><button class="btn acc sm" id="resq">Resume test</button><button class="btn ghost sm" id="discq">Discard</button></div></div>`;
 }
 const toQ = arr => arr.map(([q, o, a, w]) => ({ q, o, a, w }));
 async function aiQuiz(tids, area, n = 10) {
@@ -1476,7 +1663,8 @@ V.cards = () => {
     <div class="flash" style="max-width:none;margin:0"><span class="small mute">Today · ${esc(fname)}</span>
       <div class="front">${session ? `${session} card${session > 1 ? "s" : ""} ready` : "All caught up."}</div>
       <p class="mute">${session ? `${due.length} due for review, ${Math.min(fresh.length, S.limit)} new.` : locked > 0 ? `Mark concepts as Learning or Got it to unlock their cards, or add this whole deck now.` : "Nothing due. Cram if you want extra practice."}</p>
-      <div class="row" style="margin-top:auto">${session ? `<button class="btn acc" id="fcgo">Start session</button>` : ""}<button class="btn ghost" id="fccram">Cram 20</button>${locked > 0 ? `<button class="btn ghost" id="fcall">Add all ${locked} cards to deck</button>` : ""}</div></div>
+      ${D.core.ses?.fc ? `<p><b>Unfinished session:</b> ${D.core.ses.fc.ids.length} card${D.core.ses.fc.ids.length > 1 ? "s" : ""} left.</p>` : ""}
+      <div class="row" style="margin-top:auto">${D.core.ses?.fc ? `<button class="btn acc" id="fcres">Resume session</button>` : ""}${session ? `<button class="btn ${D.core.ses?.fc ? "ghost" : "acc"}" id="fcgo">${D.core.ses?.fc ? "Start new session" : "Start session"}</button>` : ""}<button class="btn ghost" id="fccram">Cram 20</button>${locked > 0 ? `<button class="btn ghost" id="fcall">Add all ${locked} cards to deck</button>` : ""}</div></div>
    </div>
    <details class="card" style="margin-top:14px"><summary style="cursor:pointer;font-weight:700">Settings</summary>
     <p class="small mute" style="margin-top:10px">Card types in this deck</p>
@@ -1502,6 +1690,9 @@ function nextBox(c, r) { const cur = D.core.srs[c.id] || { b: 0 }; return Math.m
 const ivl = b => b === 0 ? "today" : INTS[b] === 1 ? "1 day" : INTS[b] < 30 ? INTS[b] + " days" : INTS[b] === 30 ? "1 month" : "2 months";
 function fcNext() {
   FC.cur = FC.queue.shift() || null; FC.show = false; FC.typed = "";
+  D.core.ses = D.core.ses || {};
+  if (FC.cur) D.core.ses.fc = { ids: [FC.cur.id, ...FC.queue.map(c => c.id)], filter: FC.filter, cram: !!FC.cram, done: FC.done, total: FC.total, tally: FC.tally }; else delete D.core.ses.fc;
+  save("core");
   const a = $("#fcarea"); if (!a) return; drawBack();
   if (!FC.cur) {
     const [ag, hd, gd, ez] = FC.tally, n = ag + hd + gd + ez;
@@ -1566,7 +1757,7 @@ addEventListener("keydown", e => {
 /* tests centre */
 V.tests = () => {
   const hist = D.core.quiz.map((q, i) => ({ ...q, i })).slice(-30).reverse();
-  return `<div class="wrap"><h1>Tests</h1><p class="mute">Mixed tests interleave topics, which is harder and builds stronger memory.</p>
+  return `<div class="wrap"><h1>Tests</h1><p class="mute">Mixed tests interleave topics, which is harder and builds stronger memory.</p>${resumeQuizHTML()}
   <div class="card"><h3>Build a mixed test</h3><div class="row">${SCHOOLS.map(s => `<label class="check" style="padding:4px 10px 4px 0"><input type="checkbox" class="mx" value="${s.id}" checked><span>${s.n}. ${esc(s.name)}</span></label>`).join("")}</div>
    <div class="row" style="margin-top:10px"><label for="mxn" class="f" style="margin:0">Questions</label><select class="f" id="mxn" style="width:auto"><option>10</option><option selected>20</option><option>40</option></select>
    <button class="btn acc" id="mxgo">Start mixed test</button><button class="btn ai-only" id="mxai">Claude mixed test</button></div></div>
@@ -1689,7 +1880,7 @@ function drawBack() { const h = location.hash || "#home"; const b = $("#back"); 
 let OPEN = null;
 function render() {
   const h = decodeURIComponent(location.hash.slice(1)) || "home";
-  drawNav(h);
+  drawNav(h); Store.status();
   let html;
   if (h.startsWith("t-")) html = V.topic(h.slice(2));
   else if (h.startsWith("s-")) html = V.school(h.slice(2));
@@ -1741,6 +1932,10 @@ document.addEventListener("click", e => {
   if (ds.delres) { const [t, i] = ds.delres.split("|"); D.work.res[t].splice(+i, 1); save("work"); $("#tabbody").innerHTML = TABS.resources(TOPICS[t].t); return; }
   if (ds.dellog) { const [k, t, i] = ds.dellog.split("|"); D.work[k][t].splice(+i, 1); save("work"); $("#tabbody").innerHTML = TABS[k === "prac" ? "practical" : "cases"](TOPICS[t].t); return; }
   if (el.id === "fcgo") { fcStart(false); return; }
+  if (el.id === "fcres") { const f = D.core.ses.fc, map = Object.fromEntries(allCards().map(c => [c.id, c])); FC.filter = f.filter; FC.cram = f.cram; FC.done = f.done; FC.total = f.total; FC.tally = f.tally || [0, 0, 0, 0]; FC.undo = null; FC.queue = f.ids.map(i => map[i]).filter(Boolean); fcNext(); return; }
+  if (el.id === "resq") { const q = D.core.ses.quiz; runQuiz($("#qarea"), q.qs, q.meta, q); el.closest(".card").remove(); return; }
+  if (el.id === "discq") { delete D.core.ses.quiz; save("core"); el.closest(".card").remove(); return; }
+  if (el.id === "sbclose") { Store.notice = ""; $("#savebar").hidden = true; return; }
   if (el.id === "fccram") { fcStart(true); return; }
   if (el.id === "fcback") { FC.cur = null; render(); return; }
   if (el.id === "fcshow") { fcReveal(); return; }
@@ -1769,7 +1964,8 @@ document.addEventListener("change", e => {
   if (e.target.id === "fcmode") { FCSET().mode = e.target.value; save("core"); }
   if (e.target.dataset.cov) { const c = D.work.companies.find(x => x.id === e.target.dataset.cov); c.v = e.target.value; save("work"); }
 });
-document.addEventListener("input", e => {
+document.addEventListener("input", e => { TYPING = true; try { onInput(e); } finally { TYPING = false; } });
+function onInput(e) {
   const ds = e.target.dataset;
   if (ds.note) { const [t, k] = ds.note.split("|"); (D.notes[t] = D.notes[t] || {})[k] = e.target.value; touch(); saveNotes(t); }
   else if (ds.core) { D.core[ds.core] = e.target.value; save("core"); }
@@ -1779,7 +1975,7 @@ document.addEventListener("input", e => {
   else if (ds.mos) { const [id, i] = ds.mos.split("|"); const m = D.work.memos.find(x => x.id === id); (m.s = m.s || [])[+i] = e.target.value; touch(); save("work"); }
   else if (ds.bn) { D.work.books[ds.bn] = Object.assign({}, D.work.books[ds.bn], { n: e.target.value }); save("work"); }
   else if (e.target.id === "q") { clearTimeout(V.st); V.st = setTimeout(() => { const q = e.target.value.trim(); if (q.length > 1) { drawNav(""); view().innerHTML = V.search(q); drawBack(); } else render(); }, 200); }
-});
+}
 document.addEventListener("submit", e => {
   e.preventDefault(); const f = e.target;
   if (f.id === "resform") { const t = f.dataset.t; (D.work.res[t] = D.work.res[t] || []).push({ t: $("#rt").value.trim(), u: $("#ru").value.trim(), k: $("#rk").value, n: $("#rn").value.trim() }); save("work"); $("#tabbody").innerHTML = TABS.resources(TOPICS[t].t); toast("Resource added"); }
@@ -1791,10 +1987,14 @@ document.addEventListener("submit", e => {
 });
 addEventListener("claude:export", e => e.detail?.setRows?.("#view", ALL_ITEMS.map(i => ({ School: TOPICS[i.topic].s.name, Topic: TOPICS[i.topic].t.name, Concept: i.name, Status: ["New", "Learning", "Got it"][stOf(i.id)], Lesson: i.lesson, "My notes": (D.notes[i.topic] || {})[i.id] || "" }))));
 addEventListener("keydown", e => { if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); goBack(); } });
-addEventListener("pagehide", () => { persistLocal(); flush(); });
 
 /* ---------- boot ---------- */
-drawTimer(); lastRoute = location.hash; STACK.push(location.hash || "#home"); render(); connectCloud();
+drawTimer(); lastRoute = location.hash; STACK.push(location.hash || "#home");
+Store.init().then(() => {
+  const tm = D.core.ses?.timer; // resume a focus timer that was running when the page closed
+  if (tm) { if (Date.now() - tm.start < tm.len * 60000) startTimer(tm.len, tm.start); else { delete D.core.ses.timer; logMins(tm.len); toast(`Your ${tm.len}-minute focus session finished while the app was closed, so it was logged.`); } }
+  render(); Store.status(); connectCloud();
+}).catch(e => { Store.fail(e); render(); });
 }
 
 </script>
