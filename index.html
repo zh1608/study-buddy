@@ -78,7 +78,7 @@ main{padding:0 0 60px}
 .sec{margin:30px 0 12px}
 .list{list-style:none;padding:0;margin:0}
 .list li{padding:10px 0;border-bottom:1px solid var(--line)}
-textarea,input[type=text],input[type=url],select.f{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--bg);font-size:16px}
+textarea,input[type=text],input[type=url],input[type=email],input[type=password],select.f{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--bg);font-size:16px}
 textarea{min-height:110px;resize:vertical}
 label.f{display:block;font-weight:600;font-size:14px;margin:10px 0 4px}
 .week{display:flex;gap:6px;align-items:flex-end;height:120px;margin-top:10px}
@@ -162,6 +162,7 @@ body.ai .row.ai-only{display:flex!important}
   </main>
 </div>
 <div class="toast" id="toast" role="status"></div>
+<script src="vendor/supabase.js"></script>
 <script>
 /* School 1 — Financial Intelligence */
 (window.NS = window.NS || { schools: [] }).schools.push({
@@ -1175,16 +1176,25 @@ const Store = {
       return out;
     });
   },
-  writeParts(parts, extraMeta = {}) { // parts: { "core": obj, "notes:x": obj }
+  writeParts(parts, extraMeta = {}, del = []) { // parts: { "core": obj, "notes:x": obj }
     const at = Date.now();
     return this.tx(["appData", "metadata"], "readwrite", t => {
       const a = t.objectStore("appData"), m = t.objectStore("metadata");
       for (const [k, v] of Object.entries(parts)) a.put(v, k);
+      for (const k of del) a.delete(k);
       m.put({ at }, "lastSave");
       for (const [k, v] of Object.entries(extraMeta)) m.put(v, k);
     }).then(() => at);
   },
 
+  getMeta(k) {
+    if (this.mode !== "idb") { try { return Promise.resolve(JSON.parse(localStorage.getItem("study-buddy-meta:" + k) || "null")); } catch (e) { return Promise.resolve(null); } }
+    return this.tx(["metadata"], "readonly", t => { const o = {}; t.objectStore("metadata").get(k).onsuccess = e => o.v = e.target.result; return o; }).then(o => o.v ?? null);
+  },
+  setMeta(k, v) {
+    if (this.mode !== "idb") { try { localStorage.setItem("study-buddy-meta:" + k, JSON.stringify(v)); return Promise.resolve(); } catch (e) { return Promise.reject(e); } }
+    return this.tx(["metadata"], "readwrite", t => { t.objectStore("metadata").put(v, k); });
+  },
   async init() {
     let raw = null;
     try { this.db = await this.open(); raw = await this.readAll(); this.mode = "idb"; }
@@ -1301,6 +1311,7 @@ const Store = {
     else txt = this.lastSave ? "All changes saved · " + t : "Saved automatically in this browser";
     if (el) el.textContent = txt;
     if (bar) { const msg = this.error || this.notice || ""; bar.hidden = !msg; if (msg) bar.innerHTML = `<span>${esc(msg)}</span> <button class="btn sm" id="sbclose">OK</button>`; }
+    try { Sync.status(); } catch (e) {}
   }
 };
 const BC = "BroadcastChannel" in self ? new BroadcastChannel("study-buddy") : null;
@@ -1310,7 +1321,7 @@ addEventListener("visibilitychange", () => { if (document.visibilityState === "h
 
 /* UI-facing API (unchanged names). Typing is debounced longer than clicks. */
 let TYPING = false;
-function save(part) { if (cloudPending) editedWhileLoading.add(part); Store.mark(part, TYPING ? 800 : 250); if (cloud === "cloud") cloudDirty.add(part), scheduleCloud(); }
+function save(part) { if (cloudPending) editedWhileLoading.add(part); Store.mark(part, TYPING ? 800 : 250); if (cloud === "cloud") cloudDirty.add(part), scheduleCloud(); if (Sync.user) Sync.soon(); }
 const saveNotes = tid => save("notes-" + tid);
 function setSync(t) { Store.status(); }
 
@@ -1353,6 +1364,205 @@ async function connectCloud() {
   } catch (e) { if (++cloudTries < 4) setTimeout(connectCloud, 15000 * cloudTries); else cloudPending = false; }
 }
 
+/* ---------- account sign-in, sync and backups (Supabase; web version only) ----------
+   Each part of the data ("core", "work", "notes:<topic>") is one row in the study_data table,
+   the same records the browser database keeps. The browser database stays the main copy, so the
+   app works offline and signed out; sync copies changes both ways when signed in. */
+const SB_CFG = window.STUDY_BUDDY_SUPABASE || { url: "https://dytwsynrxntlyxtfzzsh.supabase.co", key: "sb_publishable_Ds7PxWfBkwiRC5zc--cDng_PlKrAaU8" };
+const SB = (!window.claude?.use && window.supabase?.createClient) ? (() => { try { return window.supabase.createClient(SB_CFG.url, SB_CFG.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } }); } catch (e) { return null; } })() : null;
+const canon = v => Array.isArray(v) ? "[" + v.map(x => x === undefined ? "null" : canon(x)).join(",") + "]" : isObj(v) ? "{" + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ":" + canon(v[k])).join(",") + "}" : JSON.stringify(v ?? null);
+const hashOf = v => { const s = canon(v); let h1 = 0xdeadbeef, h2 = 0x41c6ce57; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); } h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909); h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909); return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36) + ":" + s.length; };
+/* Combine two versions without losing anything: lists keep every entry, numbers keep the higher value,
+   text keeps this device's version unless it is empty. Used only when both sides changed. */
+function mergeVal(a, b) {
+  if (a == null) return b; if (b == null) return a;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const key = x => isObj(x) && (x.id ?? x.k) != null ? "id:" + (x.id ?? x.k) : "v:" + canon(x);
+    const out = a.slice(), idx = new Map(a.map((x, i) => [key(x), i]));
+    for (const x of b) { const k = key(x); if (idx.has(k)) { if (k.startsWith("id:")) out[idx.get(k)] = mergeVal(out[idx.get(k)], x); } else { idx.set(k, out.length); out.push(x); } }
+    return out;
+  }
+  if (isObj(a) && isObj(b)) { const o = { ...b }; for (const k of Object.keys(a)) o[k] = mergeVal(a[k], b[k]); return o; }
+  if (typeof a === "number" && typeof b === "number") return Math.max(a, b);
+  if (typeof a === "string" && typeof b === "string") return a.trim() ? a : b;
+  if (typeof a === "boolean" && typeof b === "boolean") return a || b;
+  return a;
+}
+const fromKey = k => k.startsWith("notes:") ? "notes-" + k.slice(6) : k;
+const snapshot = () => JSON.parse(JSON.stringify(D));
+function rowsToD(rows) { const d = blank(); for (const r of rows) { const p = fromKey(r.part); if (p === "core" || p === "work") d[p] = fillPart(p, r.data); else if (isObj(r.data)) d.notes[p.slice(6)] = r.data; } return d; }
+function downloadJSON(data, name) {
+  const blob = new Blob([JSON.stringify({ app: "Study Buddy", schema: SCHEMA, exportedAt: new Date().toISOString(), data }, null, 2)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name || `study-buddy-backup-${today()}.json`; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const fmtTime = t => new Date(t).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+
+const Sync = {
+  on: !!SB, user: null, busy: false, again: false, timer: null, state: "out", err: "", at: 0, choice: null, recovery: false, msg: "", backups: null, tries: 0,
+  parts: () => ["core", "work", ...Object.keys(D.notes).map(t => "notes-" + t)],
+  async meta() { return (await Store.getMeta("sync").catch(() => null)) || { user: null, known: {} }; },
+  set(state, err) { this.state = state; this.err = err || ""; this.status(); },
+  status() { if (!this.on) return; const t = this.text(); for (const id of ["cloudst", "acst"]) { const el = document.getElementById(id); if (el) el.textContent = t; } },
+  text() {
+    const t = this.at ? new Date(this.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+    return !this.user ? "Not signed in · progress is on this device only" : this.state === "choice" ? "Sync is waiting for your choice" : (this.state === "busy" || this.state === "out") ? "Syncing with your account…" : this.state === "offline" ? "Offline · will sync when you're back online" : this.state === "error" ? "Couldn't sync yet · will retry" : "Synced to your account" + (t ? " · " + t : "");
+  },
+  soon(ms = 4000) { if (!this.user) return; clearTimeout(this.timer); this.timer = setTimeout(() => this.run(), ms); },
+  /* Write the account's version of some parts into this browser, together with the sync record, in one step. */
+  async keep(applied, meta, del = []) {
+    if (Store.mode === "idb") {
+      const rec = {}; for (const p of applied) { rec[Store.partKey(p)] = Store.partValue(p); Store.dirty.delete(p); }
+      Store.lastSave = await Store.writeParts(rec, { sync: meta }, del);
+      if (applied.length) BC?.postMessage({ parts: applied, at: Store.lastSave });
+      Store.status();
+    } else { applied.forEach(p => Store.mark(p, 50)); await Store.setMeta("sync", meta); }
+  },
+  rerender() { const a = document.activeElement; if (!(a && /TEXTAREA|INPUT|SELECT/.test(a.tagName))) render(); },
+  async backup(reason, data) {
+    const { error } = await SB.from("study_backups").insert({ user_id: this.user.id, reason, data: data || snapshot() });
+    if (error) throw error;
+    const { data: old } = await SB.from("study_backups").select("id").order("created_at", { ascending: false }).range(30, 200);
+    if (old?.length) await SB.from("study_backups").delete().in("id", old.map(r => r.id));
+    this.backups = null;
+  },
+  async run() {
+    if (!this.user || !Store.ready) return;
+    if (this.busy) { this.again = true; return; }
+    if (!navigator.onLine) return this.set("offline");
+    this.busy = true; this.again = false; clearTimeout(this.timer); this.set("busy");
+    try {
+      const meta = await this.meta(); meta.known = meta.known || {};
+      const wasFirst = meta.user !== this.user.id;
+      if (wasFirst) await this.first(meta);
+      else await this.round(meta);
+      if (this.state === "choice") return;
+      if (meta.backupDay !== today() && meta.user === this.user.id && hasData(D)) { // one a day per account, whichever device is first
+        const since = new Date(); since.setHours(0, 0, 0, 0);
+        const { data: had, error: e2 } = await SB.from("study_backups").select("id").eq("reason", "Daily backup").gte("created_at", since.toISOString()).limit(1);
+        if (e2) throw e2;
+        if (!had.length) await this.backup("Daily backup");
+        meta.backupDay = today(); await Store.setMeta("sync", meta);
+      }
+      this.at = Date.now(); this.tries = 0; this.set("ok");
+      if (wasFirst && location.hash === "#account") render();
+    } catch (e) {
+      this.set(navigator.onLine ? "error" : "offline", e?.message || String(e));
+      this.tries++; this.soon(Math.min(300000, 15000 * this.tries));
+    } finally { this.busy = false; if (this.again && this.state !== "choice") this.soon(500); }
+  },
+  /* A normal sync: bring in what changed in the account, send up what changed here. */
+  async round(meta) {
+    const { data: list, error } = await SB.from("study_data").select("part,updated_at");
+    if (error) throw error;
+    const changed = list.filter(r => meta.known[r.part]?.at !== r.updated_at).map(r => r.part);
+    let rows = [];
+    if (changed.length) { const res = await SB.from("study_data").select("part,data,updated_at").in("part", changed); if (res.error) throw res.error; rows = res.data; }
+    const remote = Object.fromEntries(rows.map(r => [r.part, r]));
+    const applied = [], push = [];
+    for (const r of rows) {
+      const p = fromKey(r.part), k = r.part, hadLocal = p === "core" || p === "work" || D.notes[p.slice(6)] !== undefined;
+      const localChanged = hadLocal && (!meta.known[k] || meta.known[k].h !== hashOf(Store.partValue(p)));
+      if (!localChanged) { this.applyPart(p, r.data); applied.push(p); meta.known[k] = { at: r.updated_at, h: hashOf(Store.partValue(p)) }; continue; }
+      // changed on both sides: keep the other device's version as a backup, then combine
+      const other = snapshot(); if (p === "core" || p === "work") other[p] = r.data; else other.notes[p.slice(6)] = r.data;
+      await this.backup("Another device's version, kept before combining changes", other);
+      this.applyPart(p, mergeVal(Store.partValue(p), r.data)); applied.push(p);
+      if (hashOf(Store.partValue(p)) === hashOf(r.data)) meta.known[k] = { at: r.updated_at, h: hashOf(r.data) };
+      else push.push(p), meta.known[k] = { at: r.updated_at, h: meta.known[k]?.h };
+    }
+    for (const p of this.parts()) { const k = Store.partKey(p); if (!remote[k] && (!meta.known[k] || meta.known[k].h !== hashOf(Store.partValue(p)))) push.push(p); }
+    await this.keep(applied, meta);
+    if (applied.length) this.rerender();
+    for (const p of push) await this.pushPart(p, meta);
+    await Store.setMeta("sync", meta);
+  },
+  applyPart(p, v) { if (p === "core" || p === "work") D[p] = fillPart(p, v); else if (isObj(v)) D.notes[p.slice(6)] = v; },
+  /* Send one part. It only replaces the account's copy if nobody changed it since this device last saw it. */
+  async pushPart(p, meta, force) {
+    const k = Store.partKey(p), value = JSON.parse(JSON.stringify(Store.partValue(p))), h = hashOf(value), at = meta.known[k]?.at;
+    let res;
+    if (force) res = await SB.from("study_data").upsert({ user_id: this.user.id, part: k, data: value }, { onConflict: "user_id,part" }).select("part,updated_at");
+    else if (at) res = await SB.from("study_data").update({ data: value }).eq("user_id", this.user.id).eq("part", k).eq("updated_at", at).select("part,updated_at");
+    else res = await SB.from("study_data").insert({ user_id: this.user.id, part: k, data: value }).select("part,updated_at");
+    if (res.error) { if (res.error.code === "23505") { this.again = true; return; } throw res.error; }
+    if (!res.data?.length) { this.again = true; return; } // changed elsewhere meanwhile: the next round combines it
+    meta.known[k] = { at: res.data[0].updated_at, h };
+  },
+  /* First sync of this browser with this account. Nothing is replaced without a backup first. */
+  async first(meta) {
+    const { data: rows, error } = await SB.from("study_data").select("part,data,updated_at");
+    if (error) throw error;
+    const remoteD = rowsToD(rows), remoteHas = rows.length > 0 && hasData(remoteD), localHas = hasData(D);
+    if (meta.user && meta.user !== this.user.id) { // this browser holds another account's progress
+      if (localHas) await Store.setMeta("device-backup", { user: meta.user, at: Date.now(), data: snapshot() });
+      await this.replaceWith(remoteD, rows, meta);
+      this.msg = "Loaded this account's progress. The progress that was on this device from the other account was kept aside in this browser.";
+      return;
+    }
+    if (localHas && remoteHas) { this.choice = rows; this.set("choice"); if (location.hash !== "#account") location.hash = "#account"; else render(); return; }
+    if (localHas) { await this.backup("This device's progress, before its first sync"); for (const p of this.parts()) await this.pushPart(p, meta, true); meta.user = this.user.id; await Store.setMeta("sync", meta); this.msg = "Your progress on this device is now saved to your account."; return; }
+    await this.replaceWith(remoteD, rows, meta);
+  },
+  /* Replace this browser's progress with the account's (used when this device has nothing, or after a choice). */
+  async replaceWith(newD, rows, meta) {
+    const old = Object.keys(D.notes).filter(t => !newD.notes[t]);
+    D = { core: fillPart("core", newD.core), work: fillPart("work", newD.work), notes: newD.notes || {} };
+    meta.user = this.user.id; meta.known = {};
+    for (const r of rows) meta.known[r.part] = { at: r.updated_at, h: hashOf(Store.partValue(fromKey(r.part))) };
+    await this.keep(this.parts(), meta, old.map(t => "notes:" + t));
+    Store.dirty.clear(); try { localStorage.removeItem(PENDING); } catch (e) {}
+    this.rerender();
+  },
+  async choose(how) {
+    const rows = this.choice; if (!rows) return;
+    this.busy = true; this.set("busy");
+    try {
+      const meta = await this.meta(); meta.known = {};
+      const remoteD = rowsToD(rows);
+      await this.backup("This device's progress, before its first sync");
+      await this.backup("Account progress, before this device's first sync", remoteD);
+      if (how === "account") await this.replaceWith(remoteD, rows, meta);
+      else {
+        D = { core: fillPart("core", mergeVal(D.core, remoteD.core)), work: fillPart("work", mergeVal(D.work, remoteD.work)), notes: mergeVal(D.notes, remoteD.notes) };
+        meta.user = this.user.id;
+        for (const p of this.parts()) await this.pushPart(p, meta, true);
+        await this.keep(this.parts(), meta);
+      }
+      this.choice = null; this.msg = how === "account" ? "This device now has your account's progress. Its old progress was saved as a backup in your account." : "Done. Both sets of progress were combined and saved to your account. Copies of each were saved as backups first.";
+      this.at = Date.now(); this.set("ok");
+    } catch (e) { this.set("error", e?.message || String(e)); }
+    finally { this.busy = false; render(); }
+  },
+  /* Restore or import: back up first, then make this the progress everywhere. */
+  async restore(newD, label) {
+    if (!validD(newD)) throw new Error("That file isn't a Study Buddy backup");
+    newD = { core: fillPart("core", newD.core), work: fillPart("work", newD.work), notes: isObj(newD.notes) ? newD.notes : {} };
+    if (this.user) await this.backup("Before " + label);
+    else await Store.setMeta("device-backup", { at: Date.now(), data: snapshot() });
+    for (const t of Object.keys(D.notes)) if (!newD.notes[t]) newD.notes[t] = {};
+    D = newD;
+    const meta = await this.meta();
+    await this.keep(this.parts(), meta);
+    render();
+    if (this.user) await this.run();
+  },
+  start() {
+    if (!SB) return;
+    if (/type=recovery/.test(location.hash)) this.recovery = true;
+    addEventListener("online", () => this.run());
+    addEventListener("offline", () => this.user && this.set("offline"));
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") this.run(); });
+    setInterval(() => { if (document.visibilityState === "visible") this.run(); }, 60000);
+    SB.auth.onAuthStateChange((ev, session) => {
+      const u = session?.user || null, changed = (u?.id || null) !== (this.user?.id || null);
+      this.user = u;
+      if (ev === "PASSWORD_RECOVERY") { this.recovery = true; setTimeout(() => { location.hash = "#account"; render(); }, 0); }
+      if (changed) setTimeout(() => { this.backups = null; this.status(); if (location.hash === "#account") render(); if (u) this.run(); }, 0);
+    });
+  }
+};
+Sync.start();
+
 /* ---------- AI (Claude) ---------- */
 let AI = null;
 if (window.claude?.use) claude.use("sample").then(s => { if (s) { AI = s; document.body.classList.add("ai"); } }).catch(() => {});
@@ -1378,12 +1588,13 @@ const weekMins = () => { let m = 0; for (let k = 0; k < 7; k++) m += D.core.log[
 
 /* ---------- nav ---------- */
 const NAV = [["home", "Today"], ["schools", "Schools"], ["cards", "Flashcards"], ["tests", "Tests"], ["roadmap", "Roadmap"], ["lifelong", "Lifelong system"], ["companies", "Company research"], ["memos", "Investment memos"], ["reading", "Books & reading"], ["methods", "Study methods"]];
+if (SB || !window.claude?.use) NAV.push(["account", SB ? "Account & sync" : "Backups"]);
 function drawNav(route) {
   const cur = route.startsWith("t-") ? "t-" + route.slice(2) : route;
   $("#side").innerHTML = `<div class="brand">Study <b>Buddy</b></div><div class="tag">Your personal university, 2027–2028</div>` +
     NAV.map(([k, l]) => `<a href="#${k}" class="${cur === k ? "on" : ""}">${l}</a>`).join("") +
     `<div class="grp">Schools</div>` + SCHOOLS.map(s => `<a href="#s-${s.id}" class="${route === "s-" + s.id ? "on" : ""}"><span class="dot" style="background:${s.color}"></span>${s.n}. ${esc(s.name)}</a>`).join("") +
-    `<div class="sync" id="sync"></div>`;
+    `<div class="sync" id="sync"></div>` + (SB ? `<a class="sync" id="cloudst" href="#account" style="display:block;color:inherit"></a>` : "");
   $("#mnav").innerHTML = NAV.map(([k, l]) => `<a href="#${k}" class="${cur === k ? "on" : ""}">${l}</a>`).join("");
 }
 
@@ -1866,6 +2077,83 @@ V.search = (q) => {
    ${books.length ? `<h2 class="sec">Books</h2><ul class="list">${books.map(b => `<li><b>${esc(b.title)}</b> <span class="small mute">${esc(b.author)}</span></li>`).join("")}</ul>` : ""}</div>`;
 };
 
+/* ---------- account & backups page ---------- */
+V.account = () => {
+  const S = Sync, u = S.user;
+  const msg = S.msg ? `<div class="card" style="border-left:4px solid var(--deep2);margin-bottom:14px">${esc(S.msg)}</div>` : "";
+  const backupCard = `<div class="card" style="margin-top:16px"><h3>Backups</h3>
+    <p class="small mute">Download a copy of all your progress as a JSON file, or load one back in. Loading a file replaces your current progress, and your current progress is backed up first.</p>
+    <div class="row" style="margin-top:8px"><button class="btn" id="jsondl">Download backup (JSON)</button><label class="btn ghost" for="jsonin" style="cursor:pointer">Restore from a JSON file</label><input type="file" id="jsonin" accept=".json,application/json" hidden></div>
+    ${u ? `<h3 style="margin-top:18px">Backups in your account</h3><p class="small mute">Made automatically once a day, before a first sync, and before any restore. The newest 30 are kept.</p><div id="bklist" class="small mute">Loading…</div><div class="row" style="margin-top:8px"><button class="btn ghost sm" id="bknow">Back up now</button></div>` : ""}</div>`;
+  if (!SB) return `<div class="wrap"><h1>Backups</h1><p class="mute">Your progress is saved automatically in this browser.</p>${msg}${backupCard}</div>`;
+  if (S.recovery) return `<div class="wrap"><h1>Choose a new password</h1><form class="card" id="pwform" style="max-width:460px"><label class="f" for="newpw">New password (at least 8 characters)</label><input type="password" id="newpw" minlength="8" required autocomplete="new-password"><div class="row" style="margin-top:12px"><button class="btn">Save new password</button><button class="btn ghost" type="button" id="pwcancel">Not now</button></div><p class="small" id="authmsg"></p></form></div>`;
+  if (!u) return `<div class="wrap"><h1>Account & sync</h1><p class="mute">Sign in to keep the same progress on your laptop and phone. Without signing in, everything still works and is saved in this browser only.</p>${msg}
+    <form class="card" id="authform" style="max-width:460px"><label class="f" for="aemail">Email</label><input type="email" id="aemail" required autocomplete="email">
+    <label class="f" for="apw">Password</label><input type="password" id="apw" minlength="8" required autocomplete="current-password">
+    <div class="row" style="margin-top:12px"><button class="btn" data-auth="in">Sign in</button><button class="btn ghost" data-auth="up">Create account</button><button class="btn ghost sm" type="button" id="aforgot">Forgot password?</button></div>
+    <p class="small" id="authmsg" aria-live="polite"></p></form>
+    <p class="small mute">When you first sign in on this device, the progress already here is backed up and then saved to your account.</p>${backupCard}</div>`;
+  if (S.state === "choice") return `<div class="wrap"><h1>Account & sync</h1><div class="card"><h3>This device and your account both have progress</h3>
+    <p>Signed in as <b>${esc(u.email)}</b>. Choose how to bring them together. Both are backed up in your account first, whichever you pick.</p>
+    <div class="row" style="margin-top:12px"><button class="btn" data-sch="merge">Combine both (recommended)</button><button class="btn ghost" data-sch="account">Use the account's progress</button></div>
+    <p class="small mute">Combine keeps everything from both: every note, test score, company and memo. Use the account's progress if this device's progress belongs to someone else.</p></div></div>`;
+  setTimeout(loadBackups, 0);
+  return `<div class="wrap"><h1>Account & sync</h1>${msg}<div class="card"><p>Signed in as <b>${esc(u.email)}</b></p>
+    <p class="small mute" id="acst">${esc(S.text())}</p><p class="small mute">Changes sync automatically a few seconds after you make them, and whenever you open the app. Your data is private to your account.</p>
+    <div class="row" style="margin-top:8px"><button class="btn" id="syncnow">Sync now</button><button class="btn ghost" id="signout">Sign out</button></div>
+    <p class="small mute">Signing out keeps your progress on this device.</p></div>${backupCard}</div>`;
+};
+async function loadBackups() {
+  const el = $("#bklist"); if (!el || !Sync.user) return;
+  if (!Sync.backups) { const { data, error } = await SB.from("study_backups").select("id,reason,created_at").order("created_at", { ascending: false }).limit(30); if (error) { el.textContent = "Couldn't load backups right now."; return; } Sync.backups = data; }
+  const e2 = $("#bklist"); if (!e2) return;
+  e2.innerHTML = Sync.backups.length ? `<ul class="list">${Sync.backups.map(b => `<li class="row"><span class="sp">${esc(fmtTime(b.created_at))} · ${esc(b.reason)}</span><button class="btn ghost sm" data-bkdl="${b.id}">Download</button><button class="btn ghost sm" data-bkre="${b.id}">Restore</button></li>`).join("")}</ul>` : "No backups yet.";
+}
+async function getBackup(id) { const { data, error } = await SB.from("study_backups").select("data,created_at").eq("id", id).single(); if (error) throw error; return data; }
+document.addEventListener("click", async e => {
+  const el = e.target.closest("button"); if (!el) return;
+  const ds = el.dataset, say = t => { const m = $("#authmsg"); if (m) m.textContent = t; };
+  try {
+    if (ds.auth) {
+      e.preventDefault(); const f = $("#authform"); if (!f.reportValidity()) return;
+      const email = $("#aemail").value.trim(), password = $("#apw").value; el.disabled = true; say(ds.auth === "in" ? "Signing in…" : "Creating your account…");
+      const r = ds.auth === "in" ? await SB.auth.signInWithPassword({ email, password }) : await SB.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+      el.disabled = false;
+      if (r.error) say(/fetch|network/i.test(r.error.message) ? "Couldn't reach the sign-in server. Check your internet connection and try again." : r.error.message);
+      else if (!r.data.session) say("Account created. Check your email for a confirmation link, then come back and sign in.");
+      else { Sync.msg = ds.auth === "up" ? "Account created and signed in." : ""; render(); }
+      return;
+    }
+    if (el.id === "aforgot") { const email = $("#aemail").value.trim(); if (!email) { say("Type your email above first."); return; } const r = await SB.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname }); say(r.error ? r.error.message : "If that email has an account, a reset link is on its way."); return; }
+    if (el.id === "pwcancel") { Sync.recovery = false; render(); return; }
+    if (el.id === "signout") { el.disabled = true; await Sync.run(); await SB.auth.signOut(); Sync.user = null; Sync.msg = "Signed out. Your progress is still on this device."; render(); return; }
+    if (el.id === "syncnow") { await Sync.run(); toast(Sync.state === "ok" ? "Synced" : "Couldn't sync yet"); return; }
+    if (ds.sch) { el.disabled = true; await Sync.choose(ds.sch); return; }
+    if (el.id === "jsondl") { downloadJSON(snapshot()); toast("Backup downloaded"); return; }
+    if (el.id === "bknow") { el.disabled = true; await Sync.backup("Manual backup"); toast("Backed up"); loadBackups(); el.disabled = false; return; }
+    if (ds.bkdl) { const b = await getBackup(ds.bkdl); downloadJSON(b.data, `study-buddy-backup-${b.created_at.slice(0, 10)}.json`); return; }
+    if (ds.bkre) {
+      if (!el.dataset.sure) { el.dataset.sure = 1; el.textContent = "Tap again to restore"; el.classList.add("acc"); return; }
+      el.disabled = true; toast("Restoring…"); const b = await getBackup(ds.bkre); await Sync.restore(b.data, "restoring the backup from " + fmtTime(b.created_at)); toast("Backup restored"); return;
+    }
+  } catch (err) { el.disabled = false; toast("Something went wrong: " + (err?.message || err)); }
+});
+document.addEventListener("change", async e => {
+  if (e.target.id !== "jsonin" || !e.target.files[0]) return;
+  try {
+    const x = JSON.parse(await e.target.files[0].text()), d = x?.data && validD(x.data) ? x.data : x;
+    if (!validD(d)) throw new Error("That file isn't a Study Buddy backup");
+    toast("Loading backup…"); await Sync.restore(d, "loading a backup file"); toast("Backup loaded");
+  } catch (err) { toast(err?.message || "Couldn't read that file"); }
+  e.target.value = "";
+});
+document.addEventListener("submit", async e => {
+  if (e.target.id !== "pwform") return;
+  const r = await SB.auth.updateUser({ password: $("#newpw").value });
+  if (r.error) { $("#authmsg").textContent = r.error.message; return; }
+  Sync.recovery = false; Sync.msg = "Password changed. You're signed in."; if (location.hash !== "#account") location.hash = "#account"; else render();
+});
+
 /* ---------- router ---------- */
 function rerenderScores() { const h = location.hash; if (h.startsWith("#t-") && TAB === "test") { const id = h.slice(3); $("#tabbody").innerHTML = TABS.test(TOPICS[id].t); } else render(); }
 const STACK = [];
@@ -1885,6 +2173,7 @@ function render() {
   if (h.startsWith("t-")) html = V.topic(h.slice(2));
   else if (h.startsWith("s-")) html = V.school(h.slice(2));
   else html = (V[h] || V.home)();
+  if (Sync.recovery) html = V.account();
   view().innerHTML = html; drawBack();
   if (OPEN) { const d = document.getElementById("i-" + OPEN); if (d) { d.open = true; d.scrollIntoView({ block: "center" }); } OPEN = null; }
 }
@@ -1993,7 +2282,7 @@ drawTimer(); lastRoute = location.hash; STACK.push(location.hash || "#home");
 Store.init().then(() => {
   const tm = D.core.ses?.timer; // resume a focus timer that was running when the page closed
   if (tm) { if (Date.now() - tm.start < tm.len * 60000) startTimer(tm.len, tm.start); else { delete D.core.ses.timer; logMins(tm.len); toast(`Your ${tm.len}-minute focus session finished while the app was closed, so it was logged.`); } }
-  render(); Store.status(); connectCloud();
+  render(); Store.status(); connectCloud(); if (Sync.user) Sync.run();
 }).catch(e => { Store.fail(e); render(); });
 }
 
